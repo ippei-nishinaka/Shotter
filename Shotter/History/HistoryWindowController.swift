@@ -192,31 +192,60 @@ struct HistoryView: View {
 private struct HistoryCell: View {
 
     @ObservedObject var store: HistoryStore
+    @ObservedObject private var transcription = TranscriptionCoordinator.shared
     let item: HistoryItem
 
     @State private var isHovering = false
+    @State private var isRenaming = false
+    @State private var draftName = ""
+    @FocusState private var isNameFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             thumbnail
-            Text(item.displayName)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
-            Text(item.sizeDescription)
+                .contentShape(Rectangle())
+                .onTapGesture { open() }
+            if isRenaming {
+                TextField("名前", text: $draftName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                    .focused($isNameFocused)
+                    .onSubmit(commitRename)
+                    .onExitCommand { isRenaming = false }
+                    .onChange(of: isNameFocused) { focused in
+                        if !focused && isRenaming { commitRename() }
+                    }
+            } else {
+                Text(item.displayName)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(item.url.lastPathComponent + "（ダブルクリックで名前を変更）")
+                    .onTapGesture(count: 2) { startRenaming() }
+            }
+            Text(subtitle)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { open() }
         .onHover { isHovering = $0 }
         .contextMenu {
             if item.kind == .video {
                 Button("動画エディタで開く") { open() }
                 Button("QuickTime Player で再生") { NSWorkspace.shared.open(item.url) }
+                Divider()
+                if item.hasTranscript {
+                    Button("文字起こしを開く") { TranscriptWindowController.show(for: item.url) }
+                } else if transcription.job(for: item.url) != nil {
+                    Button("文字起こしの進み具合を見る") { TranscriptWindowController.show(for: item.url) }
+                } else {
+                    Button("文字起こしする") { TranscriptWindowController.show(for: item.url, startsIfNeeded: true) }
+                }
             } else {
                 Button("注釈エディタで開く") { open() }
             }
             Button("コピー") { copyToPasteboard() }
+            Button("名前を変更…") { startRenaming() }
             Button("Finder で表示") { store.revealInFinder(item) }
             Divider()
             Button("削除", role: .destructive) { store.delete(item) }
@@ -251,6 +280,9 @@ private struct HistoryCell: View {
                     .padding(8)
             }
         }
+        .overlay(alignment: .topLeading) {
+            transcriptBadge.padding(8)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
@@ -258,6 +290,36 @@ private struct HistoryCell: View {
                     lineWidth: isHovering ? 2 : 1
                 )
         )
+    }
+
+    /// 文字起こし済み・文字起こし中の印。クリックで文字起こしのウィンドウを開く。
+    @ViewBuilder
+    private var transcriptBadge: some View {
+        if item.kind == .video {
+            if let job = transcription.job(for: item.url) {
+                badge(
+                    job.progress.map { "文字起こし中 \(Int($0 * 100))%" } ?? "文字起こし待ち",
+                    systemImage: "waveform"
+                )
+            } else if item.hasTranscript {
+                badge("文字起こし", systemImage: "text.bubble.fill")
+            }
+        }
+    }
+
+    private func badge(_ title: String, systemImage: String) -> some View {
+        Button {
+            TranscriptWindowController.show(for: item.url)
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.accentColor.opacity(0.9)))
+        }
+        .buttonStyle(.plain)
+        .help("クリックで文字起こしを開きます")
     }
 
     private func open() {
@@ -273,6 +335,31 @@ private struct HistoryCell: View {
             historyURL: item.url,
             document: store.loadDocument(for: item)
         )
+    }
+
+    /// 名前を変えたものは、撮った日時も添える。
+    private var subtitle: String {
+        [item.customName != nil ? item.dateText : nil, item.sizeDescription.isEmpty ? nil : item.sizeDescription]
+            .compactMap { $0 }
+            .joined(separator: "・")
+    }
+
+    private func startRenaming() {
+        draftName = item.baseName
+        isRenaming = true
+        DispatchQueue.main.async { isNameFocused = true }
+    }
+
+    private func commitRename() {
+        guard isRenaming else { return }
+        isRenaming = false
+        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != item.baseName else { return }
+        do {
+            try store.rename(item, to: name)
+        } catch {
+            AlertPresenter.showError(error, title: "名前を変えられませんでした")
+        }
     }
 
     private func copyToPasteboard() {

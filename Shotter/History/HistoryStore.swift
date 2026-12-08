@@ -37,14 +37,32 @@ struct HistoryItem: Identifiable, Equatable {
     /// 動画の長さ（秒）。
     var duration: TimeInterval?
     var fileSize: Int64?
+    /// 文字起こし済みの動画か。
+    var hasTranscript = false
 
     var id: String { url.lastPathComponent }
 
+    /// 一覧に出す名前。名前を変えたものはその名前、そのままのものは撮った日時。
     var displayName: String {
+        customName ?? dateText
+    }
+
+    var dateText: String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
         formatter.dateFormat = "M月d日(E) HH:mm"
         return formatter.string(from: date)
+    }
+
+    /// 利用者がつけた名前（拡張子なし）。自動でつけた `Shotter-日時` のままなら nil。
+    var customName: String? {
+        let base = url.deletingPathExtension().lastPathComponent
+        return base.range(of: #"^Shotter-\d{8}-\d{6}-\d{3}$"#, options: .regularExpression) == nil ? base : nil
+    }
+
+    /// 名前の欄に最初に入れておく文字（拡張子なし）。
+    var baseName: String {
+        url.deletingPathExtension().lastPathComponent
     }
 
     var sizeDescription: String {
@@ -306,13 +324,85 @@ final class HistoryStore: ObservableObject {
         return (moved, failed)
     }
 
-    /// 画像・動画と対になって置かれるファイル（注釈・収録情報・ポスター）。
+    // MARK: - 名前の変更
+
+    enum RenameError: LocalizedError {
+        case emptyName
+        case alreadyExists(String)
+        case inUse
+
+        var errorDescription: String? {
+            switch self {
+            case .emptyName:
+                return "名前が空です。"
+            case .alreadyExists(let name):
+                return "「\(name)」という名前のファイルがすでにあります。別の名前にしてください。"
+            case .inUse:
+                return "エディタか文字起こしのウィンドウで開いているか、文字起こしの途中です。閉じてから（終わってから）名前を変えてください。"
+            }
+        }
+    }
+
+    /// ファイル名として使えない文字を置き換え、末尾の拡張子を外す。
+    static func sanitizedName(_ name: String, extension pathExtension: String) -> String {
+        var result = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.lowercased().hasSuffix("." + pathExtension.lowercased()) {
+            result = String(result.dropLast(pathExtension.count + 1))
+        }
+        result = result.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        while result.hasPrefix(".") { result.removeFirst() }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 画像・動画の名前を変える。注釈・収録情報・文字起こしなど、対になるファイルもいっしょに変える。
+    /// 撮った日時（作成日）は変わらないので、一覧の並びもそのまま。
+    /// - Returns: 新しい場所。
+    @discardableResult
+    func rename(_ item: HistoryItem, to newName: String) throws -> URL {
+        let pathExtension = item.url.pathExtension
+        let name = Self.sanitizedName(newName, extension: pathExtension)
+        guard !name.isEmpty else { throw RenameError.emptyName }
+        let destination = item.url.deletingLastPathComponent().appendingPathComponent(name).appendingPathExtension(pathExtension)
+        guard destination.lastPathComponent != item.url.lastPathComponent else { return item.url }
+
+        // 開いているウィンドウは元の場所に書き戻すので、開いている間は変えない。
+        let key = item.url.standardizedFileURL
+        if NSApp.windows.contains(where: { $0.isVisible && $0.representedURL?.standardizedFileURL == key })
+            || TranscriptWindowController.isOpen(for: key)
+            || TranscriptionCoordinator.shared.job(for: key) != nil {
+            throw RenameError.inUse
+        }
+
+        // 大文字・小文字だけの違いは同じファイルとみなされるので、そのときは「すでにある」にしない。
+        let sameFileDifferentCase = destination.lastPathComponent.lowercased() == item.url.lastPathComponent.lowercased()
+        let pairs = [(item.url, destination)] + sidecarURLs(for: item).map { sidecar in
+            let suffix = String(sidecar.lastPathComponent.dropFirst(item.url.deletingPathExtension().lastPathComponent.count))
+            return (sidecar, destination.deletingLastPathComponent().appendingPathComponent(name + suffix))
+        }
+        if !sameFileDifferentCase {
+            for (_, target) in pairs where fileManager.fileExists(atPath: target.path) {
+                throw RenameError.alreadyExists(target.lastPathComponent)
+            }
+        }
+
+        try fileManager.moveItem(at: item.url, to: destination)
+        for (source, target) in pairs.dropFirst() where fileManager.fileExists(atPath: source.path) {
+            try? fileManager.moveItem(at: source, to: target)
+        }
+        thumbnailCache[item.id] = nil
+        VoiceprintStore.shared.videoDidMove(from: item.url, to: destination)
+        reload()
+        return destination
+    }
+
+    /// 画像・動画と対になって置かれるファイル（注釈・収録情報・ポスター・文字起こし）。移動・名前の変更・削除でいっしょに扱う。
     private func sidecarURLs(for item: HistoryItem) -> [URL] {
         var urls = [annotationsURL(for: item.url)]
         if item.kind == .video {
             urls.append(recordingInfoURL(for: item.url))
             urls.append(posterURL(for: item.url))
             urls.append(editedPosterURL(for: item.url))
+            urls.append(transcriptURL(for: item.url))
         }
         return urls
     }
@@ -423,6 +513,42 @@ final class HistoryStore: ObservableObject {
         return try? JSONDecoder().decode(VideoDocument.self, from: data)
     }
 
+    // MARK: - 文字起こし
+
+    /// 動画と対になる文字起こし。`Shotter-....mov` に対して `Shotter-....transcript.json`。
+    func transcriptURL(for videoURL: URL) -> URL {
+        videoURL.deletingPathExtension().appendingPathExtension("transcript.json")
+    }
+
+    func loadTranscript(for videoURL: URL) -> Transcript? {
+        guard let data = try? Data(contentsOf: transcriptURL(for: videoURL)) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(Transcript.self, from: data)
+    }
+
+    @discardableResult
+    func saveTranscript(_ transcript: Transcript, for videoURL: URL) -> Bool {
+        guard fileManager.fileExists(atPath: videoURL.path) else { return false }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(transcript),
+              (try? data.write(to: transcriptURL(for: videoURL), options: .atomic)) != nil
+        else { return false }
+        // 履歴の一覧の印を付ける。
+        let key = videoURL.standardizedFileURL
+        if let index = items.firstIndex(where: { $0.url.standardizedFileURL == key }), !items[index].hasTranscript {
+            items[index].hasTranscript = true
+        }
+        return true
+    }
+
+    /// 文字起こし済みの動画（新しい順）。メニューバーの「文字起こし」に並べる。
+    var transcribedVideos: [HistoryItem] {
+        items.filter { $0.kind == .video && $0.hasTranscript }
+    }
+
     /// 履歴にある動画なら、その収録情報。
     func recordingInfo(for videoURL: URL) -> RecordingInfo? {
         loadRecordingInfo(for: videoURL)
@@ -476,7 +602,8 @@ final class HistoryStore: ObservableObject {
                         pixelSize: info.map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) },
                         kind: .video,
                         duration: info?.duration,
-                        fileSize: fileSize
+                        fileSize: fileSize,
+                        hasTranscript: fileManager.fileExists(atPath: transcriptURL(for: url).path)
                     )
                 default:
                     return nil
@@ -521,11 +648,8 @@ final class HistoryStore: ObservableObject {
     func delete(_ item: HistoryItem, reloading: Bool = true) -> Bool {
         do {
             try fileManager.removeItem(at: item.url)
-            try? fileManager.removeItem(at: annotationsURL(for: item.url))
-            if item.kind == .video {
-                try? fileManager.removeItem(at: recordingInfoURL(for: item.url))
-                try? fileManager.removeItem(at: posterURL(for: item.url))
-                try? fileManager.removeItem(at: editedPosterURL(for: item.url))
+            for sidecar in sidecarURLs(for: item) {
+                try? fileManager.removeItem(at: sidecar)
             }
             thumbnailCache[item.id] = nil
             if reloading { reload() }

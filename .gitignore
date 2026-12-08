@@ -3,3 +3,4 @@ build/
 *.dSYM/
 xcuserdata/
 dist/
+tools/ShotterDiarizer/.build/

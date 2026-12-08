@@ -887,7 +887,10 @@ enum DebugSupport {
     /// 設定ウィンドウを開いて PNG に書き出し、終了する。
     @MainActor
     static func openSettingsAndDump() {
-        SettingsWindowController.show()
+        // `--settings-pane <meeting など>` で開くページを選べる。
+        let pane = CommandLine.arguments.firstIndex(of: "--settings-pane")
+            .flatMap { CommandLine.arguments.indices.contains($0 + 1) ? SettingsPane(rawValue: CommandLine.arguments[$0 + 1]) : nil }
+        SettingsWindowController.show(pane: pane)
         dumpWindowAndQuit(titled: "Shotter 設定")
     }
 

@@ -185,6 +185,44 @@ final class SettingsModel: ObservableObject {
         )
     }
 
+    // MARK: 会議・文字起こし
+
+    @Published var detectsMeetings: Bool {
+        didSet {
+            Preferences.detectsMeetings = detectsMeetings
+            MeetingDetector.shared.applyPreference()
+        }
+    }
+
+    @Published var mutedMeetingServices: Set<MeetingService> {
+        didSet { Preferences.mutedMeetingServices = mutedMeetingServices }
+    }
+
+    func asksForMeetings(of service: MeetingService) -> Binding<Bool> {
+        Binding(
+            get: { !self.mutedMeetingServices.contains(service) },
+            set: { asks in
+                if asks { self.mutedMeetingServices.remove(service) } else { self.mutedMeetingServices.insert(service) }
+            }
+        )
+    }
+
+    @Published var autoTranscription: AutoTranscription {
+        didSet { Preferences.autoTranscription = autoTranscription }
+    }
+
+    @Published var transcriptionLanguage: TranscriptionLanguage {
+        didSet { Preferences.transcriptionLanguage = transcriptionLanguage }
+    }
+
+    @Published var separatesSpeakers: Bool {
+        didSet { Preferences.separatesSpeakers = separatesSpeakers }
+    }
+
+    @Published var ownSpeakerName: String {
+        didSet { Preferences.ownSpeakerName = ownSpeakerName }
+    }
+
     @Published var imageFormat: ImageFormat {
         didSet { Preferences.imageFormat = imageFormat }
     }
@@ -233,6 +271,12 @@ final class SettingsModel: ObservableObject {
         microphone = MicrophoneChoice.current
         showsCursorInRecording = Preferences.showsCursorInRecording
         recordingCountdown = Preferences.recordingCountdown
+        detectsMeetings = Preferences.detectsMeetings
+        mutedMeetingServices = Preferences.mutedMeetingServices
+        autoTranscription = Preferences.autoTranscription
+        transcriptionLanguage = Preferences.transcriptionLanguage
+        separatesSpeakers = Preferences.separatesSpeakers
+        ownSpeakerName = Preferences.ownSpeakerName
         imageFormat = Preferences.imageFormat
         jpegQuality = Preferences.jpegQuality
         loginItemMessage = message(for: LoginItemManager.state)
@@ -266,6 +310,11 @@ final class SettingsModel: ObservableObject {
         microphone = MicrophoneChoice.off
         showsCursorInRecording = false
         recordingCountdown = true
+        detectsMeetings = true
+        mutedMeetingServices = []
+        autoTranscription = .meetings
+        transcriptionLanguage = .default
+        separatesSpeakers = true
         imageFormat = .png
         jpegQuality = 0.9
     }
@@ -300,21 +349,349 @@ struct HotKeyRecorder: NSViewRepresentable {
     }
 }
 
+/// 設定のページ。左のサイドバーで切り替える。
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case general, capture, recording, meeting, history
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general:   return "一般"
+        case .capture:   return "撮影"
+        case .recording: return "収録"
+        case .meeting:   return "会議と文字起こし"
+        case .history:   return "履歴と保存先"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .general:   return "gearshape.fill"
+        case .capture:   return "camera.viewfinder"
+        case .recording: return "record.circle"
+        case .meeting:   return "person.2.wave.2.fill"
+        case .history:   return "clock.arrow.circlepath"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .general:   return .gray
+        case .capture:   return .blue
+        case .recording: return .red
+        case .meeting:   return .purple
+        case .history:   return .orange
+        }
+    }
+}
+
 struct SettingsView: View {
 
     @ObservedObject var model: SettingsModel
+    @State var pane: SettingsPane
 
-    /// 画面に収まりきらないときの高さ。nil なら中身に合わせて伸ばす（Form は高さを決めるとスクロールする）。
-    var height: CGFloat?
+    @State private var showsResetConfirmation = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            detail
+        }
+        // タイトルバーの下までサイドバーを伸ばす（ウィンドウは fullSizeContentView）。
+        .ignoresSafeArea()
+        .frame(width: 720, height: 540)
+        .confirmationDialog(
+            "すべての設定をデフォルトに戻しますか？",
+            isPresented: $showsResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("デフォルトに戻す", role: .destructive) { model.resetToDefaults() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("ホットキーや撮影後の挙動など、この画面の設定がすべて既定値に戻ります（保存先はそのままです）。")
+        }
+    }
+
+    // MARK: サイドバー
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(SettingsPane.allCases) { item in
+                SidebarRow(pane: item, isSelected: pane == item) { pane = item }
+            }
+            Spacer()
+            Button {
+                showsResetConfirmation = true
+            } label: {
+                Label("デフォルトに戻す", systemImage: "arrow.counterclockwise")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 14)
+        }
+        .padding(.top, 52)
+        .padding(.horizontal, 10)
+        .frame(width: 210)
+        .frame(maxHeight: .infinity)
+        .background(SidebarMaterial())
+    }
+
+    // MARK: ページ
+
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                SettingsIcon(pane: pane, size: 26)
+                Text(pane.title)
+                    .font(.system(size: 20, weight: .bold))
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 46)
+            .padding(.bottom, 2)
+
+            Group {
+                switch pane {
+                case .general:   generalPage
+                case .capture:   capturePage
+                case .recording: recordingPage
+                case .meeting:   meetingPage
+                case .history:   historyPage
+                }
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var generalPage: some View {
+        Form {
+            Section("起動") {
+                Toggle("Mac の起動時に Shotter を自動起動する", isOn: $model.launchAtLogin)
+                if let loginItemMessage = model.loginItemMessage {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(loginItemMessage)
+                            .font(.caption)
+                            .foregroundStyle(model.loginItemNeedsPathFix ? .orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if model.loginItemNeedsPathFix {
+                            Button("今の場所に更新") { model.fixLoginItemPath() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
+
+            Section {
+                hotKeyRow(title: HotKeyAction.areaCapture.title, combo: $model.areaHotKey, failed: model.areaHotKeyFailed)
+                hotKeyRow(title: HotKeyAction.windowCapture.title, combo: $model.windowHotKey, failed: model.windowHotKeyFailed)
+                hotKeyRow(title: HotKeyAction.textRecognition.title, combo: $model.textHotKey, failed: model.textHotKeyFailed)
+                hotKeyRow(title: HotKeyAction.screenRecording.title, combo: $model.recordingHotKey, failed: model.recordingHotKeyFailed)
+            } header: {
+                Text("グローバルホットキー")
+            } footer: {
+                footnote("欄をクリックしてキーを押すと変更できます。Delete で割り当てなし、Esc でキャンセル。")
+            }
+        }
+    }
+
+    private var capturePage: some View {
+        Form {
+            Section("撮影したあと") {
+                Picker("撮影後", selection: $model.afterCaptureAction) {
+                    ForEach(AfterCaptureAction.allCases) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                caption(model.afterCaptureAction.detail)
+                Toggle("コピー・保存したらエディタを閉じる", isOn: $model.closesEditorOnCopyOrSave)
+            }
+
+            Section {
+                Toggle("最初から影を付ける", isOn: $model.addsShadowByDefault)
+                Toggle("最初から角を丸める", isOn: $model.roundsCornersByDefault)
+            } header: {
+                Text("見た目")
+            } footer: {
+                footnote("オフでも、エディタで S / R キーを押せばその 1 枚だけ切り替えられます。")
+            }
+
+            Section("画像の形式") {
+                Picker("既定の形式", selection: $model.imageFormat) {
+                    ForEach(ImageFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                }
+                if model.imageFormat == .jpeg {
+                    LabeledContent("JPEG 画質") {
+                        HStack {
+                            Slider(value: $model.jpegQuality, in: 0.3...1.0)
+                                .frame(width: 150)
+                            Text("\(Int(model.jpegQuality * 100))%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var recordingPage: some View {
+        Form {
+            Section("映像") {
+                Picker("画質", selection: $model.recordingQuality) {
+                    ForEach(RecordingQuality.allCases) { quality in
+                        Text(quality.title).tag(quality)
+                    }
+                }
+                caption("\(model.recordingQuality.detail)\n\(model.recordingSizeEstimate)（小さなウィンドウほど少なくなります）")
+                Toggle("マウスポインタを写す", isOn: $model.showsCursorInRecording)
+                Toggle("開始前に 3 秒カウントダウンする", isOn: $model.recordingCountdown)
+            }
+
+            Section {
+                Picker("Mac の音", selection: $model.recordingSound) {
+                    ForEach(RecordingSoundChoice.allCases) { choice in
+                        Text(choice.title(appName: nil)).tag(choice)
+                    }
+                }
+                Picker("マイク", selection: $model.microphone) {
+                    MicrophonePickerItems(devices: model.microphones, selection: model.microphone)
+                }
+            } header: {
+                Text("音")
+            } footer: {
+                footnote("「収録するアプリの音だけ」なら、他のアプリの通知音などは入りません。音・マイク・マウスポインタ・画質は、収録前のバーでもその都度切り替えられます。")
+            }
+        }
+    }
+
+    @State private var showsMeetingServices = false
+    @State private var showsEngineInfo = false
+
+    private var meetingPage: some View {
+        Form {
+            Section {
+                Toggle("会議が始まったら収録するか聞く", isOn: $model.detectsMeetings)
+                if model.detectsMeetings {
+                    DisclosureGroup(isExpanded: $showsMeetingServices) {
+                        ForEach(MeetingService.allCases) { service in
+                            Toggle(service.title, isOn: model.asksForMeetings(of: service))
+                        }
+                    } label: {
+                        HStack {
+                            Text("対象のアプリ")
+                            Spacer()
+                            Text(MeetingService.allCases.filter { model.asksForMeetings(of: $0).wrappedValue }.map(\.title).joined(separator: "・"))
+                                .foregroundStyle(.secondary)
+                                .font(.caption)
+                        }
+                    }
+                }
+            } header: {
+                Text("会議の検出")
+            } footer: {
+                footnote("会議を見つけると画面の右上で「収録しますか？」と聞き、終わると止めるかも聞きます。")
+            }
+
+            Section("文字起こし") {
+                Picker("収録後に文字起こし", selection: $model.autoTranscription) {
+                    ForEach(AutoTranscription.allCases) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                }
+                Picker("言語", selection: $model.transcriptionLanguage) {
+                    ForEach(TranscriptionLanguage.allCases) { language in
+                        Text(language.title).tag(language)
+                    }
+                }
+            }
+
+            Section("話者") {
+                Toggle("相手の声を話者ごとに分ける", isOn: $model.separatesSpeakers)
+                if let reason = SpeakerDiarizer.unavailableReason {
+                    Label(reason, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                LabeledContent("自分の名前") {
+                    TextField("", text: $model.ownSpeakerName, prompt: Text("自分"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 160)
+                }
+                VoiceprintList()
+            }
+
+            Section {
+                DisclosureGroup("処理のしくみ", isExpanded: $showsEngineInfo) {
+                    caption("文字起こしは \(SpeechEngine.name)、話者分離は \(SpeakerDiarizer.engineName) で、どちらも Mac の中だけで処理します。音声や声紋を外へ送ることはありません。")
+                    caption("自分の声はマイク、相手の声は Mac の音として別々に録っているので、相手側だけを声紋で聞き分けます。初回は話者分離のモデル（約 30MB）をダウンロードします。")
+                    caption("収録前のバーの「文字起こしする」でも切り替えられ、動画エディタの「文字起こし」ボタンからあとで行うこともできます。")
+                }
+            }
+        }
+    }
+
+    private var historyPage: some View {
+        Form {
+            Section {
+                Picker("画像", selection: $model.historyRetention) {
+                    ForEach(HistoryRetention.allCases) { retention in
+                        Text(retention.title).tag(retention)
+                    }
+                }
+                Picker("動画", selection: $model.videoHistoryRetention) {
+                    ForEach(HistoryRetention.allCases) { retention in
+                        Text(retention.title).tag(retention)
+                    }
+                }
+            } header: {
+                Text("保持期間")
+            } footer: {
+                footnote("期間を過ぎたものは自動でディスクから削除されます。動画を「保存しない」にすると、収録した動画はムービーフォルダの Shotter に保存されます。")
+            }
+
+            Section {
+                saveDirectoryRow(title: "画像", kind: .image)
+                saveDirectoryRow(title: "動画", kind: .video)
+            } header: {
+                Text("保存先")
+            } footer: {
+                footnote("選んだフォルダが見つからないとき（外付けディスクを外したときなど）は、既定の場所に保存します。")
+            }
+        }
+    }
+
+    // MARK: 部品
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func footnote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     /// LabeledContent にカスタムビューを渡すと、macOS の Form 上ではラベルと中身が
     /// 縦に積まれてしまい行が 2 段になることがある。HStack で明示的に横並びにする。
     @ViewBuilder
-    private func hotKeyRow(
-        title: String,
-        combo: Binding<KeyCombo?>,
-        failed: Bool
-    ) -> some View {
+    private func hotKeyRow(title: String, combo: Binding<KeyCombo?>, failed: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
@@ -323,14 +700,10 @@ struct SettingsView: View {
                     .frame(width: 170, height: 24)
                     .help("クリックしてからキーを押すと変更できます。Delete で割り当てなし、Esc でキャンセル")
             }
-
             if failed {
-                Label(
-                    "他の操作や他のアプリが使用中のため登録できませんでした",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
+                Label("他の操作や他のアプリが使用中のため登録できませんでした", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
     }
@@ -360,207 +733,86 @@ struct SettingsView: View {
             }
         }
     }
+}
+
+/// システム設定風の、色つきの角丸アイコン。
+private struct SettingsIcon: View {
+    let pane: SettingsPane
+    var size: CGFloat = 22
 
     var body: some View {
-        Form {
-            Section {
-                hotKeyRow(
-                    title: HotKeyAction.areaCapture.title,
-                    combo: $model.areaHotKey,
-                    failed: model.areaHotKeyFailed
-                )
-                hotKeyRow(
-                    title: HotKeyAction.windowCapture.title,
-                    combo: $model.windowHotKey,
-                    failed: model.windowHotKeyFailed
-                )
-                hotKeyRow(
-                    title: HotKeyAction.textRecognition.title,
-                    combo: $model.textHotKey,
-                    failed: model.textHotKeyFailed
-                )
-                hotKeyRow(
-                    title: HotKeyAction.screenRecording.title,
-                    combo: $model.recordingHotKey,
-                    failed: model.recordingHotKeyFailed
-                )
-            } header: {
-                Text("グローバルホットキー")
+        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+            .fill(pane.tint.gradient)
+            .frame(width: size, height: size)
+            .overlay(
+                Image(systemName: pane.symbolName)
+                    .font(.system(size: size * 0.52, weight: .semibold))
+                    .foregroundStyle(.white)
+            )
+    }
+}
+
+private struct SidebarRow: View {
+    let pane: SettingsPane
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                SettingsIcon(pane: pane)
+                Text(pane.title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                Spacer(minLength: 0)
             }
-
-            Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("撮影後", selection: $model.afterCaptureAction) {
-                        ForEach(AfterCaptureAction.allCases) { action in
-                            Text(action.title).tag(action)
-                        }
-                    }
-                    Text(model.afterCaptureAction.detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("最初から影を付ける", isOn: $model.addsShadowByDefault)
-                    Toggle("最初から角を丸める", isOn: $model.roundsCornersByDefault)
-                    Text("どちらもオフのままでも、エディタで S / R キーを押せばその 1 枚だけ切り替えられます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("コピー・保存したらウィンドウを閉じる", isOn: $model.closesEditorOnCopyOrSave)
-                    Text("オフにすると、コピーや保存のあともエディタのウィンドウが開いたままになります。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 10)
-            } header: {
-                Text("撮影")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("画質", selection: $model.recordingQuality) {
-                        ForEach(RecordingQuality.allCases) { quality in
-                            Text(quality.title).tag(quality)
-                        }
-                    }
-                    Text("\(model.recordingQuality.detail)\n\(model.recordingSizeEstimate)（小さなウィンドウほど少なくなります）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("音", selection: $model.recordingSound) {
-                        ForEach(RecordingSoundChoice.allCases) { choice in
-                            Text(choice.title(appName: nil)).tag(choice)
-                        }
-                    }
-                    Text("Mac のスピーカーから出る音です。「収録するアプリの音だけ」なら、他のアプリの通知音などは入りません。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Picker("マイク", selection: $model.microphone) {
-                    MicrophonePickerItems(devices: model.microphones, selection: model.microphone)
-                }
-
-                Toggle("マウスポインタを写す", isOn: $model.showsCursorInRecording)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("開始前に 3 秒カウントダウンする", isOn: $model.recordingCountdown)
-                    Text("音・マイク・マウスポインタ・画質は、収録前に出るバーでもその都度切り替えられます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } header: {
-                Text("収録")
-            }
-
-            Section {
-                Picker("画像の保持期間", selection: $model.historyRetention) {
-                    ForEach(HistoryRetention.allCases) { retention in
-                        Text(retention.title).tag(retention)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("動画の保持期間", selection: $model.videoHistoryRetention) {
-                        ForEach(HistoryRetention.allCases) { retention in
-                            Text(retention.title).tag(retention)
-                        }
-                    }
-                    Text("期間を過ぎたものは、自動でディスクから削除されます（起動時・設定変更時と、起動中は 1 時間ごと）。動画を「保存しない」にした場合、収録した動画はムービーフォルダの Shotter に保存されます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                saveDirectoryRow(title: "画像の保存先", kind: .image)
-                VStack(alignment: .leading, spacing: 4) {
-                    saveDirectoryRow(title: "動画の保存先", kind: .video)
-                    Text("選んだフォルダが見つからないとき（外付けディスクを外したときなど）は、既定の場所に保存します。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } header: {
-                Text("履歴")
-            }
-
-            Section {
-                Toggle("Mac の起動時に Shotter を自動起動する", isOn: $model.launchAtLogin)
-
-                if let loginItemMessage = model.loginItemMessage {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(loginItemMessage)
-                            .font(.caption)
-                            .foregroundStyle(model.loginItemNeedsPathFix ? .orange : .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if model.loginItemNeedsPathFix {
-                            Button("今の場所に更新") { model.fixLoginItemPath() }
-                                .buttonStyle(.link)
-                                .font(.caption)
-                        }
-                    }
-                }
-            } header: {
-                Text("起動")
-            }
-
-            Section {
-                Picker("既定の形式", selection: $model.imageFormat) {
-                    ForEach(ImageFormat.allCases) { format in
-                        Text(format.title).tag(format)
-                    }
-                }
-
-                LabeledContent("JPEG 画質") {
-                    HStack {
-                        Slider(value: $model.jpegQuality, in: 0.3...1.0)
-                            .frame(width: 150)
-                        Text("\(Int(model.jpegQuality * 100))%")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                }
-                .disabled(model.imageFormat != .jpeg)
-            } header: {
-                Text("保存")
-            }
-
-            Section {
-                HStack {
-                    Spacer()
-                    Button("デフォルトに戻す") { showsResetConfirmation = true }
-                }
-            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : (isHovering ? Color.primary.opacity(0.06) : Color.clear))
+            )
+            .contentShape(Rectangle())
         }
-        .formStyle(.grouped)
-        .frame(width: 460, height: height)
-        .fixedSize(horizontal: false, vertical: height == nil)
-        .confirmationDialog(
-            "すべての設定をデフォルトに戻しますか？",
-            isPresented: $showsResetConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("デフォルトに戻す", role: .destructive) { model.resetToDefaults() }
-            Button("キャンセル", role: .cancel) {}
-        } message: {
-            Text("ホットキーや撮影後の挙動など、この画面の設定がすべて既定値に戻ります（保存先はそのままです）。")
-        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+private struct SidebarMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
     }
 
-    @State private var showsResetConfirmation = false
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// 覚えている声紋の数と、声紋の一覧を開くボタン。
+private struct VoiceprintList: View {
+
+    @ObservedObject private var store = VoiceprintStore.shared
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("覚えている声紋")
+                Text(store.voiceprints.isEmpty
+                     ? "まだありません。文字起こしで相手に名前をつけると加わります。"
+                     : store.voiceprints.map(\.name).joined(separator: "、"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("声紋を管理…") { VoiceprintsWindowController.show() }
+        }
+    }
 }
 
 @MainActor
@@ -568,14 +820,15 @@ final class SettingsWindowController: NSWindowController {
 
     private static var shared: SettingsWindowController?
 
-    static func show() {
-        if let existing = shared {
+    static func show(pane: SettingsPane? = nil) {
+        if let existing = shared, pane == nil {
             NSApp.activate(ignoringOtherApps: true)
             existing.window?.makeKeyAndOrderFront(nil)
             return
         }
+        shared?.close()
 
-        let controller = SettingsWindowController()
+        let controller = SettingsWindowController(pane: pane ?? .general)
         shared = controller
 
         NSApp.activate(ignoringOtherApps: true)
@@ -584,33 +837,26 @@ final class SettingsWindowController: NSWindowController {
         controller.window?.makeKeyAndOrderFront(nil)
     }
 
-    private init() {
+    private init(pane: SettingsPane) {
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 460, height: 380),
-            styleMask: [.titled, .closable],
+            contentRect: CGRect(x: 0, y: 0, width: 720, height: 540),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "Shotter 設定"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
 
         super.init(window: window)
         // 閉じたら作り直す。収録前のバーなど、他の場所で変えた設定を次に開いたとき読み直すため。
         window.delegate = self
 
-        let model = SettingsModel()
-        let hosting = NSHostingView(rootView: SettingsView(model: model))
-
-        // 項目が増えて縦に長くなったので、画面に入りきらなければ高さを抑えてスクロールさせる。
-        let naturalSize = hosting.fittingSize
-        let available = (NSScreen.main?.visibleFrame.height ?? naturalSize.height) - 60
-        if naturalSize.height > available {
-            hosting.rootView = SettingsView(model: model, height: available)
-            window.setContentSize(CGSize(width: naturalSize.width, height: available))
-        } else {
-            window.setContentSize(naturalSize)
-        }
+        let hosting = NSHostingView(rootView: SettingsView(model: SettingsModel(), pane: pane))
         window.contentView = hosting
+        window.setContentSize(CGSize(width: 720, height: 540))
     }
 
     required init?(coder: NSCoder) {

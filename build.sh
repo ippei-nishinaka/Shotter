@@ -10,6 +10,10 @@
 #   ./build.sh dist       … 配布用の universal binary を作って zip に固める
 #   ./build.sh clean      … build/ と dist/ を削除
 #
+# 話者分離の補助ツール（tools/ShotterDiarizer、FluidAudio に依存）も SwiftPM でビルドして
+# Shotter.app/Contents/Helpers/ に入れる。初回は依存の取得とビルドに数分かかる。
+# SHOTTER_SKIP_DIARIZER=1 なら作らない（その場合、文字起こしはできるが話者分離はできない）。
+#
 # dist で公証まで行う場合は、次の 2 つを環境変数で渡す。
 # どちらも未設定なら ad-hoc 署名のままパッケージだけ作る。
 #
@@ -151,7 +155,9 @@ for arch in "${ARCHS[@]}"; do
         -framework CoreMedia \
         -framework AVFoundation \
         -framework IOKit \
-        -framework Vision
+        -framework Vision \
+        -framework Speech \
+        -framework CoreAudio
     SLICES+=("$OBJ_DIR/$APP_NAME-$arch")
 done
 
@@ -165,16 +171,56 @@ cp "$SRC_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 cp "$SRC_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
+# --- 話者分離の補助ツール ---------------------------------------------------
+# 実行速度が大きく変わるので、デバッグビルドでも常に release でビルドする。
+DIARIZER_DIR="$ROOT/tools/ShotterDiarizer"
+HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
+DIARIZER_BIN=""
+if [ "${SHOTTER_SKIP_DIARIZER:-}" = "1" ]; then
+    echo "⏭  話者分離の補助ツールはビルドしません（SHOTTER_SKIP_DIARIZER=1）"
+else
+    echo "🔨 話者分離の補助ツール (FluidAudio) をビルド中"
+    DIARIZER_SLICES=()
+    for arch in "${ARCHS[@]}"; do
+        # 1 つのアーキテクチャだけなら既定の場所を使い、前回のビルドを使い回す。
+        if [ ${#ARCHS[@]} -gt 1 ]; then
+            SWIFTPM_ARGS=(-c release --package-path "$DIARIZER_DIR" --scratch-path "$DIARIZER_DIR/.build/$arch" --triple "${arch}-apple-macosx14.0")
+        else
+            SWIFTPM_ARGS=(-c release --package-path "$DIARIZER_DIR")
+        fi
+        LOG="$OBJ_DIR/diarizer-$arch.log"
+        if ! swift build "${SWIFTPM_ARGS[@]}" > "$LOG" 2>&1; then
+            echo "❌ 話者分離の補助ツールをビルドできませんでした（$LOG）" >&2
+            tail -20 "$LOG" >&2
+            echo "   補助ツールなしでビルドするには SHOTTER_SKIP_DIARIZER=1 を付けてください" >&2
+            exit 1
+        fi
+        DIARIZER_SLICES+=("$(swift build "${SWIFTPM_ARGS[@]}" --show-bin-path)/shotter-diarize")
+    done
+    mkdir -p "$HELPERS_DIR"
+    DIARIZER_BIN="$HELPERS_DIR/shotter-diarize"
+    if [ ${#DIARIZER_SLICES[@]} -gt 1 ]; then
+        lipo -create -output "$DIARIZER_BIN" "${DIARIZER_SLICES[@]}"
+    else
+        cp "${DIARIZER_SLICES[0]}" "$DIARIZER_BIN"
+    fi
+fi
+
 # --- 署名 -------------------------------------------------------------------
 if [ "$MODE" = "dist" ]; then
     # 配布物では自己署名 "Shotter Dev" を使わない（他人の Mac では信頼されず、
     # かえって「壊れている」と判断されることがあるため）。
     if [ -n "${SHOTTER_DEVELOPER_ID:-}" ]; then
         echo "🔏 署名 ID: $SHOTTER_DEVELOPER_ID (hardened runtime)"
+        if [ -n "$DIARIZER_BIN" ]; then
+            codesign --force --sign "$SHOTTER_DEVELOPER_ID" \
+                --options runtime --timestamp "$DIARIZER_BIN"
+        fi
         codesign --force --sign "$SHOTTER_DEVELOPER_ID" \
             --options runtime --timestamp "$APP_BUNDLE"
     else
         echo "🔏 署名 ID: ad-hoc（未公証。受け取った人は Gatekeeper の解除操作が必要です）"
+        [ -n "$DIARIZER_BIN" ] && codesign --force --sign - --timestamp=none "$DIARIZER_BIN" >/dev/null
         codesign --force --sign - --timestamp=none "$APP_BUNDLE" >/dev/null
     fi
 else
@@ -188,6 +234,7 @@ else
     else
         echo "🔏 署名 ID: ad-hoc (権限を保持したい場合は tools/create-signing-identity.sh を実行)"
     fi
+    [ -n "$DIARIZER_BIN" ] && codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$DIARIZER_BIN" >/dev/null
     codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE" >/dev/null
 fi
 

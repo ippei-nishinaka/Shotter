@@ -167,6 +167,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         RecordingCoordinator.shared.discard()
     }
 
+    /// 「文字起こし」のサブメニュー。メニューを開くたびに作り直す。
+    private let transcriptsMenu = NSMenu()
+
     /// ホットキーで呼べる項目。メニューを開くたびに、今のショートカットを書き直す。
     private var hotKeyItems: [(item: NSMenuItem, action: HotKeyAction, detail: String?)] = []
 
@@ -226,6 +229,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         history.toolTip = "撮影した画像や収録した動画を後から取り出せます"
         menu.addItem(history)
 
+        let transcripts = NSMenuItem(title: "文字起こし", action: nil, keyEquivalent: "")
+        transcripts.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: nil)
+        transcripts.submenu = transcriptsMenu
+        menu.addItem(transcripts)
+
         menu.addItem(.separator())
 
         let permission = NSMenuItem(
@@ -269,6 +277,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         refreshShortcuts()
+        rebuildTranscriptsMenu()
     }
 
     /// 登録できているホットキーを、項目の右側（出せないキーはツールチップ）に出す。
@@ -287,6 +296,64 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 entry.detail,
             ].compactMap { $0 }.joined(separator: "\n")
         }
+    }
+
+    /// 処理中のものと、文字起こし済みの新しい動画 10 件を並べる。
+    private func rebuildTranscriptsMenu() {
+        transcriptsMenu.removeAllItems()
+        let history = HistoryStore.shared
+        history.reload()
+        let coordinator = TranscriptionCoordinator.shared
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        formatter.dateFormat = "M月d日(E) HH:mm"
+        func dateText(for url: URL) -> String {
+            let date = history.items.first { $0.url.standardizedFileURL == url.standardizedFileURL }?.date
+                ?? (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+            return date.map(formatter.string(from:)) ?? url.lastPathComponent
+        }
+
+        let running = coordinator.jobs.sorted { $0.key.path < $1.key.path }
+        for (url, job) in running {
+            let percent = job.progress.map { " \(Int($0 * 100))%" } ?? ""
+            let item = NSMenuItem(title: "\(dateText(for: url))  \(job.phase)\(percent)", action: #selector(openTranscript(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = url
+            item.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+            transcriptsMenu.addItem(item)
+        }
+        if !running.isEmpty { transcriptsMenu.addItem(.separator()) }
+
+        let done = history.transcribedVideos.filter { coordinator.job(for: $0.url) == nil }.prefix(10)
+        if done.isEmpty && running.isEmpty {
+            let empty = NSMenuItem(title: "まだありません（動画エディタの「文字起こし」から始められます）", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            transcriptsMenu.addItem(empty)
+        }
+        for video in done {
+            var title = video.displayName
+            if let duration = video.duration { title += "（\(VideoDurationBadge.format(duration))）" }
+            let item = NSMenuItem(title: title, action: #selector(openTranscript(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = video.url
+            transcriptsMenu.addItem(item)
+        }
+
+        transcriptsMenu.addItem(.separator())
+        let voiceprints = NSMenuItem(title: "声紋を管理…", action: #selector(openVoiceprints), keyEquivalent: "")
+        voiceprints.target = self
+        voiceprints.image = NSImage(systemSymbolName: "person.wave.2", accessibilityDescription: nil)
+        transcriptsMenu.addItem(voiceprints)
+    }
+
+    @objc private func openVoiceprints() {
+        VoiceprintsWindowController.show()
+    }
+
+    @objc private func openTranscript(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        TranscriptWindowController.show(for: url)
     }
 
     // MARK: - Actions

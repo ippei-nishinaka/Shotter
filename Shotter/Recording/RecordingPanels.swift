@@ -126,6 +126,23 @@ final class RecordingSetupModel: ObservableObject {
         didSet { Preferences.recordingQuality = quality }
     }
 
+    /// 収録を終えたら文字起こしするか。設定の「収録後に文字起こし」と同じ値で、
+    /// オンにすると「音声の入った収録すべて」、オフにすると「会議の収録だけ」になる。
+    @Published var transcribes = Preferences.autoTranscription == .always {
+        didSet {
+            if transcribes {
+                Preferences.autoTranscription = .always
+            } else if Preferences.autoTranscription == .always {
+                Preferences.autoTranscription = .meetings
+            }
+        }
+    }
+
+    /// 音もマイクも入れないなら、文字起こしするものがない。
+    var hasAudio: Bool {
+        sound != .none || microphone != MicrophoneChoice.off
+    }
+
     // MARK: 予約
 
     /// 開始をすぐにするか、時刻を指定するか。
@@ -301,6 +318,17 @@ struct RecordingSetupView: View {
                     .toggleStyle(.checkbox)
                     .fixedSize()
 
+                Toggle("文字起こしする", isOn: Binding(
+                    get: { model.transcribes && model.hasAudio },
+                    set: { model.transcribes = $0 }
+                ))
+                .toggleStyle(.checkbox)
+                .fixedSize()
+                .disabled(!model.hasAudio)
+                .help(model.hasAudio
+                    ? "収録を止めたあと、話した内容を書き起こします（相手の声は話者ごとに分けます）。Mac の中だけで処理します"
+                    : "音もマイクも入れない収録は、文字起こしできません")
+
                 Spacer(minLength: 24)
 
                 Button("キャンセル", action: onCancel)
@@ -356,6 +384,8 @@ enum RecordingSetupPanel {
         /// 決めた時点のウィンドウの位置と大きさ。
         var frame: CGRect
         var schedule: RecordingSchedule
+        /// 収録を終えたら文字起こしするか。
+        var transcribes: Bool
     }
 
     /// - Returns: 「収録開始」「予約する」ならその内容、キャンセルなら nil。
@@ -436,7 +466,9 @@ enum RecordingSetupPanel {
         panel?.orderOut(nil)
         border.orderOut()
         dimmers.forEach { $0.orderOut() }
-        return started ? Result(frame: targetFrame, schedule: model.resolvedSchedule()) : nil
+        return started
+            ? Result(frame: targetFrame, schedule: model.resolvedSchedule(), transcribes: model.transcribes && model.hasAudio)
+            : nil
     }
 
     private static func sizeText(for frame: CGRect) -> String {

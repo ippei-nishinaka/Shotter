@@ -3,8 +3,10 @@
 macOS 用のメニューバー常駐型スクリーンショット注釈アプリ。
 撮影 → 注釈 → コピー／保存 までを、キーボードから手を離さずに完結できます。
 
-外部パッケージに一切依存せず、Apple の標準フレームワークだけで書かれています
-（SwiftUI / AppKit / ScreenCaptureKit / Core Graphics / Core Image / Vision / Carbon）。
+アプリ本体は外部パッケージに依存せず、Apple の標準フレームワークだけで書かれています
+（SwiftUI / AppKit / ScreenCaptureKit / Core Graphics / Core Image / Vision / Speech / Carbon）。
+唯一の例外が話者分離で、Apple に API がないため [FluidAudio](https://github.com/FluidInference/FluidAudio)
+（Apache 2.0）を使う補助ツールを別プロセスとして同梱しています（後述）。
 
 ## できること
 
@@ -27,6 +29,18 @@ macOS 用のメニューバー常駐型スクリーンショット注釈アプ�
   静止画としてコピー・保存・静止画エディタで開くこともできます。
   `open -a Shotter <動画>` や Finder の「このアプリで開く」で、外の動画（.mov / .mp4 / .m4v）も
   履歴へ取り込んで編集できます
+- **会議の自動検出** — Zoom・Microsoft Teams・Google Meet（ブラウザ）の会議が始まると、画面の右上に
+  「収録しますか？」を出します。「収録する」を押すと、ウィンドウを選ばずに会議のウィンドウを、
+  相手の声（そのアプリの音）と自分のマイクを入れて収録します。会議が終わると「止めますか？」も出します。
+  サービスごとに聞かない設定もできます
+- **文字起こしと話者分離** — 収録のあと自動で（既定は会議の収録だけ）、または動画エディタの「文字起こし」
+  ボタンから書き起こします。自分の声（マイク）と相手の声（Mac の音）は別トラックで録っているので、
+  自分の発言は確実に「自分」になり、相手側だけを声紋で話者ごとに分けます。スピーカーの音をマイクが
+  拾った分は取り除きます。相手に名前をつけると声紋を覚え、次の会議から自動でその名前になります。
+  覚えた声紋は「声紋を管理…」（メニューバーの「文字起こし」か設定）で、サンプルの声（約 5 秒）を
+  聞きながら名前の変更・同じ人どうしの統合・削除ができます（名前の変更は過去の文字起こしにも反映）。
+  発言の時刻をクリックすると動画エディタでその位置を開き、テキスト / Markdown / 字幕（.srt）に書き出せます。
+  どちらも Mac の中だけで処理し、音声や声紋を外へ送りません
 - **12 種類の注釈ツール** — 矢印 / 四角（枠・塗り）/ 円 / 線 / フリーハンド / ハイライト /
   テキスト / モザイク・ぼかし / 強調 / ナンバリング、そして描いたものを編集する編集ツール
 - **撮影後のサムネイル** — クリップボードに入れつつ画面隅に 10 秒表示。クリックで注釈エディタへ
@@ -75,6 +89,10 @@ xattr -dr com.apple.quarantine /Applications/Shotter.app
 | `./build.sh run` | ビルドして起動 |
 | `./build.sh dist` | 配布用の universal binary を作って `dist/` に zip で出力 |
 | `./build.sh clean` | `build/` と `dist/` を削除 |
+
+話者分離の補助ツール（`tools/ShotterDiarizer`、SwiftPM パッケージ）もいっしょにビルドして
+`Shotter.app/Contents/Helpers/` に入れます。初回は FluidAudio の取得とビルドに数分かかり、ネットワークが必要です。
+`SHOTTER_SKIP_DIARIZER=1 ./build.sh` とすれば作りません（文字起こしはできますが、話者分離はできなくなります）。
 
 ### 公証まで行う場合
 
@@ -130,6 +148,9 @@ export SHOTTER_NOTARY_PROFILE="shotter"   # xcrun notarytool store-credentials �
 | `--debug-save-directory <フォルダ>` | 作業フォルダを保存先にして、保存・履歴表示・移動を確かめる（設定は元に戻す） |
 | `--debug-recording-statusbar <path>` | 収録中のメニューバーの表示を書き出し、メニュー項目を出力する（`--debug-scheduled` で予約中の表示） |
 | `--debug-scheduled-record <作業フォルダ>` | テスト用ウィンドウで、予約→自動開始→自動終了・取り消し・今すぐ開始を確かめる |
+| `--debug-transcribe <動画>` | 文字起こし・話者分離を通しで行い、話者と発言を出力する |
+| `--debug-transcript-ui <動画> <フォルダ>` | 会議の確認パネル・文字起こしウィンドウ・動画エディタを PNG に書き出す |
+| `--debug-meetings` | 今見つかる会議と、マイクが使われているかを出力する |
 | `--debug-record-resize <フォルダ>` | テスト用ウィンドウを収録しながら大きさを変え、前後のコマを PNG に書き出す（`--on-retina` / `--debug-quality high` も可） |
 
 ```
@@ -153,10 +174,12 @@ Shotter/
   Recording/   ScreenCaptureKit + AVAssetWriter によるウィンドウ収録
   VideoEditor/ 動画への注釈（表示時間つき）・タイムライン・書き出し
   OCR/         Vision による文字認識
+  Meeting/     Zoom・Teams・Meet の会議の検出と「収録しますか？」の確認
+  Transcription/ 文字起こし（Speech）・話者分離の呼び出し・声紋・文字起こしウィンドウ
   Support/     座標変換・クリップボード・設定・書き出しなどのユーティリティ
   Resources/   Info.plist
 build.sh       Xcode なしで .app を組み立てるビルドスクリプト
-tools/         開発用スクリプト
+tools/         開発用スクリプトと、話者分離の補助ツール（ShotterDiarizer）
 ```
 
 ## 画面収録の権限について
@@ -193,6 +216,30 @@ Shotter は macOS の「画面収録」の許可が必要です。初回起動�
 - [x] 9. 撮影後のサムネイル表示（クリックで注釈エディタへ）
 - [x] 10. Mac 起動時の自動起動（LaunchAgent）
 - [x] 11. OCR（Vision による日本語・英語の文字認識）
+- [x] 12. 会議の検出と収録の確認（Zoom / Teams / Meet）
+- [x] 13. 文字起こし・話者分離・声紋による名前づけ
+
+## 文字起こしと話者分離のしくみ
+
+| 処理 | エンジン | 備考 |
+| --- | --- | --- |
+| 文字起こし（macOS 26 以降） | Apple SpeechAnalyzer / SpeechTranscriber | Mac の中だけで処理。言語のモデルは初回にシステムが入れる |
+| 文字起こし（macOS 13〜15） | Apple SFSpeechRecognizer（オンデバイス） | 50 秒ずつに分けて認識する。初回に音声認識の許可を求める |
+| 話者分離・声紋 | FluidAudio（pyannote の分割 + WeSpeaker の声紋）。話者へのまとめは補助ツール内の階層的クラスタリング | macOS 14 以降。初回にモデル（約 30MB）を Hugging Face から取得 |
+
+1. 動画の音声トラック（Mac の音・マイク）を、それぞれ 16kHz モノラルの WAV に書き出す
+2. それぞれを文字起こしする。エンジンは間の短い発言を 1 つにまとめるので、単語ごとの時刻も受け取る
+3. Mac の音を話者分離し、単語ごとに話者を決めて区切り直す（境目は近くの句読点へ寄せる）
+4. 話者ごとの声紋を、覚えている声紋（`~/Library/Application Support/Shotter/Voiceprints.json`）と照らし、
+   コサイン類似度 0.6 以上なら名前をつける。名前をつけて覚えるとき、その人がいちばん長く続けて話した
+   区間から最大 6 秒を `VoiceSamples/<ID>.m4a` に切り出し、声紋の一覧で聞けるようにする
+5. マイクの発言のうち、相手の発言と同じ時刻でほぼ同じ言葉の部分（スピーカーの音を拾っただけのもの）を捨てる
+6. 動画の横に `<名前>.transcript.json` として保存する（履歴から消すといっしょに消える）
+
+会議の検出は 3 秒おきに、ウィンドウの一覧（名前は画面収録の権限で読める）と、マイクがどこかで
+使われているか（CoreAudio）から判定します。Zoom は「Zoom ミーティング」などのウィンドウ、
+Meet はブラウザのウィンドウ名にある会議コード（`abc-defg-hij`）、Teams はマイクの使用と会議らしいウィンドウで見分けます。
+macOS の通知センターは公証していないアプリだと出ないことがあるので、確認は独自のパネルで出します。
 
 ## 撮影の流れ
 

@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         #endif
         statusItemController = StatusItemController()
+        // Zoom・Teams・Meet の会議を見つけたら「収録しますか？」を出す。
+        MeetingDetector.shared.applyPreference()
 
         // 前回、収録中に落ちていたら、書きかけのファイルを履歴へ移す。
         Task { await HistoryStore.shared.recoverInterruptedRecordings() }
@@ -68,6 +70,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if CommandLine.arguments.contains("--debug-loginitem") {
             DebugSupport.dumpLoginItemStatusAndQuit()
+        }
+        if CommandLine.arguments.contains("--debug-transcribe") {
+            DebugSupport.runTranscriptionAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-transcript-ui") {
+            DebugSupport.dumpTranscriptUIAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-history-transcripts") {
+            DebugSupport.dumpHistoryTranscriptsAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-voiceprint-match") {
+            DebugSupport.runVoiceprintMatchCheckAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-history-rename") {
+            DebugSupport.runHistoryRenameCheckAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-voiceprints") {
+            DebugSupport.dumpVoiceprintsAndQuit()
+            return
+        }
+        if CommandLine.arguments.contains("--debug-meetings") {
+            DebugSupport.dumpMeetingsAndQuit()
+            return
         }
         if CommandLine.arguments.contains("--debug-ocr") {
             DebugSupport.runOCRCheckAndQuit()
