@@ -45,6 +45,8 @@ struct VideoEditorView: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
+            TranscriptToolbarButton(videoURL: store.videoURL)
+
             Menu {
                 Button("クリップボードにコピー", action: onCopyFrame)
                 Button("画像として保存…", action: onSaveFrame)
@@ -152,11 +154,13 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate, N
     private var keyMonitor: Any?
 
     /// 動画を読み込んでエディタを開く。同じ動画がもう開いていれば前に出すだけにする。
-    static func present(url: URL) {
+    /// - Parameter time: 指定すれば、その位置（秒）へ移る。文字起こしの発言から飛ぶのに使う。
+    static func present(url: URL, at time: Double? = nil) {
         let key = url.standardizedFileURL
         if let existing = openControllers.first(where: { $0.store.videoURL.standardizedFileURL == key }) {
             NSApp.activate(ignoringOtherApps: true)
             existing.window?.makeKeyAndOrderFront(nil)
+            if let time { existing.store.seek(to: time) }
             return
         }
 
@@ -175,6 +179,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate, N
                 controller.window?.makeKeyAndOrderFront(nil)
                 controller.focusCanvas()
                 controller.installKeyMonitor()
+                if let time { store.seek(to: time) }
             } catch {
                 AlertPresenter.showError(error, title: "動画を開けませんでした")
             }

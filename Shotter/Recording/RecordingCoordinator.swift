@@ -40,6 +40,12 @@ final class RecordingCoordinator: ObservableObject {
     /// 開始時刻までの残り秒数。メニューバーの表示に使う。
     @Published private(set) var remainingUntilStart: TimeInterval = 0
 
+    /// 会議の検出から始めた収録なら、その会議。終わりの確認と、収録後の自動文字起こしに使う。
+    @Published private(set) var meetingContext: DetectedMeeting?
+
+    /// 収録を終えたら文字起こしするか。収録前のバー（会議なら設定）で決める。
+    private var transcribesAfterRecording = false
+
     /// 予約の取り消し・今すぐ開始を待機中のループへ伝える。
     private var isScheduleCancelled = false
 
@@ -119,14 +125,67 @@ final class RecordingCoordinator: ObservableObject {
         }
     }
 
+    /// 会議の検出から呼ぶ。ウィンドウ選択と収録前のバーを飛ばし、会議のウィンドウを
+    /// 相手の声（そのアプリの音）と自分のマイクを入れて収録する。
+    func startMeetingRecording(_ meeting: DetectedMeeting) {
+        guard state == .idle, !CaptureCoordinator.shared.isBusy else {
+            NSSound.beep()
+            return
+        }
+        guard captureService.hasScreenRecordingPermission else {
+            captureService.requestScreenRecordingPermission()
+            OnboardingWindowController.show()
+            return
+        }
+        guard let frame = WindowLister.frame(of: meeting.windowID) else {
+            AlertPresenter.showError(
+                ScreenCaptureError.captureFailed("\(meeting.service.title) の会議のウィンドウが見つかりませんでした"),
+                title: "収録を開始できませんでした"
+            )
+            return
+        }
+
+        CaptureThumbnailPresenter.dismissImmediately()
+        state = .preparing
+        meetingContext = meeting
+        transcribesAfterRecording = Preferences.autoTranscription != .never
+
+        // 文字起こしで自分と相手を分けられるよう、音とマイクは設定によらず入れる。
+        // 音の範囲（そのアプリだけ／Mac 全体）と画質・マイクの機器は設定に従う。
+        var meetingOptions = Preferences.recordingOptions
+        meetingOptions.recordsSystemAudio = true
+        meetingOptions.recordsMicrophone = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.proceed(
+                    windowID: meeting.windowID,
+                    appName: meeting.appName,
+                    frame: frame,
+                    schedule: .immediate,
+                    optionsOverride: meetingOptions
+                )
+                if self.state == .idle { self.meetingContext = nil }
+            } catch {
+                self.cleanUpAfterFailure()
+                AlertPresenter.showError(error, title: "収録を開始できませんでした")
+            }
+        }
+    }
+
     /// 収録を止めて保存する。
     /// - Parameter reason: こちらから止めた理由（ウィンドウが閉じられた、など）。HUD で知らせる。
     func stop(reason: String? = nil) {
         finishRecording { [weak self] recorder in
             guard let self else { return }
+            let transcribes = self.transcribesAfterRecording
             do {
                 let (url, result) = try await self.save(recorder)
                 self.presentFinishedRecording(at: url, result: result, reason: reason)
+                if transcribes {
+                    TranscriptionCoordinator.shared.transcribeAfterRecording(url)
+                }
             } catch {
                 // 書き込みの途中で失敗しても、そこまでの分はフラグメントとして残っていることがある。
                 // 次の起動を待たずに、いま履歴へ救い出しておく。
@@ -181,6 +240,8 @@ final class RecordingCoordinator: ObservableObject {
             self.recorder = nil
             self.targetAppName = nil
             self.scheduledStop = nil
+            self.meetingContext = nil
+            self.transcribesAfterRecording = false
             self.state = .idle
             self.elapsed = 0
         }
@@ -237,12 +298,20 @@ final class RecordingCoordinator: ObservableObject {
             return
         }
 
+        transcribesAfterRecording = setup.transcribes
         try await proceed(windowID: windowID, appName: appName, frame: setup.frame, schedule: setup.schedule)
     }
 
     /// 収録前のバーで決めたあと。予約なら時刻まで待ち、それから収録を始める。
-    func proceed(windowID: CGWindowID, appName: String, frame: CGRect, schedule: RecordingSchedule) async throws {
-        options = Preferences.recordingOptions
+    /// - Parameter optionsOverride: 収録前のバーの設定（Preferences）の代わりに使う設定。会議の収録で使う。
+    func proceed(
+        windowID: CGWindowID,
+        appName: String,
+        frame: CGRect,
+        schedule: RecordingSchedule,
+        optionsOverride: RecordingOptions? = nil
+    ) async throws {
+        options = optionsOverride ?? Preferences.recordingOptions
         if options.recordsMicrophone, !(await MicrophoneCapture.requestAccessIfNeeded()) {
             options.recordsMicrophone = false
             HUDPresenter.show("マイクが許可されていないため、マイクなしで収録します", symbolName: "mic.slash.fill", duration: 2.4)
@@ -391,6 +460,8 @@ final class RecordingCoordinator: ObservableObject {
     private func cleanUpAfterFailure() {
         stopTicker()
         recorder = nil
+        meetingContext = nil
+        transcribesAfterRecording = false
         resetSchedule()
         state = .idle
         elapsed = 0

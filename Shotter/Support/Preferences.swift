@@ -35,6 +35,12 @@ enum Preferences {
         static let videoSaveDirectory = "videoSaveDirectory"
         static let gifMaxWidth = "gifMaxWidth"
         static let gifFramesPerSecond = "gifFramesPerSecond"
+        static let detectsMeetings = "detectsMeetings"
+        static let mutedMeetingServices = "mutedMeetingServices"
+        static let autoTranscription = "autoTranscription"
+        static let transcriptionLocale = "transcriptionLocale"
+        static let separatesSpeakers = "separatesSpeakers"
+        static let ownSpeakerName = "ownSpeakerName"
     }
 
     private static var defaults: UserDefaults { .standard }
@@ -273,6 +279,56 @@ enum Preferences {
             microphoneDeviceID: microphoneDeviceID,
             showsCursor: showsCursorInRecording
         )
+    }
+
+    // MARK: - 会議・文字起こし
+
+    /// Zoom・Teams・Meet の会議を見つけたら「収録しますか？」を出すか（既定は ON）。
+    static var detectsMeetings: Bool {
+        get { defaults.object(forKey: Key.detectsMeetings) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.detectsMeetings) }
+    }
+
+    /// 「このサービスでは聞かない」を選んだ会議サービス。
+    static var mutedMeetingServices: Set<MeetingService> {
+        get {
+            let raw = defaults.stringArray(forKey: Key.mutedMeetingServices) ?? []
+            return Set(raw.compactMap(MeetingService.init(rawValue:)))
+        }
+        set { defaults.set(newValue.map(\.rawValue).sorted(), forKey: Key.mutedMeetingServices) }
+    }
+
+    /// 収録を終えたら自動で文字起こしするか（既定は会議の収録だけ）。
+    static var autoTranscription: AutoTranscription {
+        get {
+            guard let raw = defaults.string(forKey: Key.autoTranscription) else { return .meetings }
+            return AutoTranscription(rawValue: raw) ?? .meetings
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.autoTranscription) }
+    }
+
+    /// 文字起こしの言語。
+    static var transcriptionLanguage: TranscriptionLanguage {
+        get {
+            guard let raw = defaults.string(forKey: Key.transcriptionLocale) else { return .default }
+            return TranscriptionLanguage(rawValue: raw) ?? .default
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.transcriptionLocale) }
+    }
+
+    /// 相手側の音声を話者ごとに分けるか（既定は ON）。
+    static var separatesSpeakers: Bool {
+        get { defaults.object(forKey: Key.separatesSpeakers) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.separatesSpeakers) }
+    }
+
+    /// マイクの声（自分）につける名前。
+    static var ownSpeakerName: String {
+        get {
+            let name = defaults.string(forKey: Key.ownSpeakerName)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? "自分" : name
+        }
+        set { defaults.set(newValue, forKey: Key.ownSpeakerName) }
     }
 
     static var jpegQuality: CGFloat {
