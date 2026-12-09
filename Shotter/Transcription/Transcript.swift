@@ -61,6 +61,15 @@ struct Transcript: Codable, Equatable {
         var text: String
     }
 
+    /// 話者分離が聞き分けた、ある話者の声の時間（相手側のトラック）。
+    /// 文字起こしの区切りは単語単位で話者を決めるので、短い相づちなどが前の話者に含まれることがある。
+    /// 声紋のサンプルを切り出すときは、こちらも見て他の人の声が混ざらない時間を選ぶ。
+    struct SpeakerSpan: Codable, Equatable {
+        var speakerKey: String
+        var start: Double
+        var end: Double
+    }
+
     var speakers: [Speaker]
     var segments: [Segment]
     var language: String
@@ -69,6 +78,8 @@ struct Transcript: Codable, Equatable {
     var createdAt: Date
     /// 話者分離ができなかったときなどの補足。画面に出す。
     var notes: [String] = []
+    /// 話者分離の結果そのもの（話者分離をしたときだけ。この仕組みより前の文字起こしには無い）。
+    var speakerSpans: [SpeakerSpan]? = nil
 
     func speaker(for key: String) -> Speaker? {
         speakers.first { $0.key == key }

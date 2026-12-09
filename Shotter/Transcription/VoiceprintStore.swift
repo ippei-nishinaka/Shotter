@@ -155,10 +155,15 @@ final class VoiceprintStore: ObservableObject {
               let range = VoiceSampleClipper.bestRange(for: speakerKey, in: transcript)
         else { return }
         try? FileManager.default.createDirectory(at: samplesDirectory, withIntermediateDirectories: true)
+        // 書き出しに失敗しても前のサンプルが残るように、別の名前で書き出してから置き換える。
         let destination = sampleFileURL(for: id)
+        let temporary = samplesDirectory.appendingPathComponent("\(id.uuidString).new.m4a")
         do {
-            try await VoiceSampleClipper.export(from: videoURL, range: range, to: destination)
+            try await VoiceSampleClipper.export(from: videoURL, range: range, to: temporary)
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: temporary, to: destination)
         } catch {
+            try? FileManager.default.removeItem(at: temporary)
             return
         }
         guard let index = voiceprints.firstIndex(where: { $0.id == id }) else {
@@ -172,11 +177,33 @@ final class VoiceprintStore: ObservableObject {
         save()
     }
 
+    /// サンプルの選び方を変えたら上げる。前の選び方で切り出したサンプルは、`fillMissingSamples()` で 1 度だけ切り出し直す。
+    /// 2: 他の人の声が混ざらない区間を選ぶようにした（それまでは混ざることがあった）。
+    private static let sampleVersion = 2
+    private static let sampleVersionKey = "voiceSampleVersion"
+
     /// サンプルの無い声紋に、履歴の文字起こしからサンプルを付ける（サンプルの仕組みができる前に登録したもの）。
+    /// 前の選び方で切り出したサンプルは、同じ会議から切り出し直す。
     func fillMissingSamples() async {
+        let outdated = UserDefaults.standard.integer(forKey: Self.sampleVersionKey) < Self.sampleVersion
         let missing = voiceprints.filter { sampleURL(for: $0.id) == nil }
-        guard !missing.isEmpty else { return }
+        guard outdated || !missing.isEmpty else { return }
         HistoryStore.shared.reload()
+
+        if outdated {
+            // 先に印をつける（窓を続けて開いても 2 度は走らせない）。
+            UserDefaults.standard.set(Self.sampleVersion, forKey: Self.sampleVersionKey)
+            for voiceprint in voiceprints where sampleURL(for: voiceprint.id) != nil {
+                guard let path = voiceprint.sampleSourcePath else { continue }
+                let videoURL = URL(fileURLWithPath: path)
+                guard let transcript = HistoryStore.shared.loadTranscript(for: videoURL),
+                      let speaker = transcript.speakers.first(where: { $0.voiceprintID == voiceprint.id })
+                else { continue }
+                // 混ざらない区間が見つからなければ、前のサンプルを残す。
+                await attachSample(to: voiceprint.id, from: videoURL, transcript: transcript, speakerKey: speaker.key, replacing: true)
+            }
+        }
+
         let videos = HistoryStore.shared.transcribedVideos
         for voiceprint in missing {
             for video in videos {
@@ -242,32 +269,69 @@ enum VoiceSampleClipper {
     /// サンプルの長さの上限（秒）。
     static let maximumLength = 6.0
 
-    /// その話者がいちばん長く続けて話している区間（最大 6 秒）。
-    /// 間に他の人の発言が挟まらず、切れ目が 0.6 秒未満の発言をひと続きとみなす。
+    /// サンプルの長さの下限（秒）。これより短い区間しか無ければ、その会議からは切り出さない。
+    static let minimumLength = 0.8
+
+    /// 他の人の声から、これだけ（秒）離す。話者分離の境目は 0.1〜0.2 秒ほどずれることがある。
+    static let otherSpeakerMargin = 0.3
+
+    /// その話者だけが話している、いちばん長い区間（最大 6 秒）。
+    ///
+    /// その話者の発言（前後を少し広げ、切れ目が 0.6 秒未満ならひと続き）から、他の人の声の時間を前後に余裕を持たせて
+    /// 取り除いた残りから選ぶ。他の人の声の時間には、文字起こしの区切りと、話者分離の結果の両方を使う
+    /// （区切りは単語ごとに話者を決めるため、短い相づちや声の重なりが前の話者の区切りに含まれることがある）。
+    /// サンプルは相手側のトラックから切り出すので、マイクの声（自分）は数えない。
     static func bestRange(for speakerKey: String, in transcript: Transcript) -> ClosedRange<Double>? {
-        var runs: [ClosedRange<Double>] = []
-        var current: ClosedRange<Double>?
-        for segment in transcript.segments.sorted(by: { $0.start < $1.start }) {
-            if segment.speakerKey == speakerKey {
-                if let run = current, segment.start - run.upperBound < 0.6 {
-                    current = run.lowerBound...max(run.upperBound, segment.end)
-                } else {
-                    if let run = current { runs.append(run) }
-                    current = segment.start...segment.end
-                }
-            } else if let run = current {
-                runs.append(run)
-                current = nil
+        // 同じ声紋がついた話者は同じ人（話者分離が 1 人を 2 人に分けて、同じ名前をつけ直した場合）。
+        let voiceprintID = transcript.speaker(for: speakerKey)?.voiceprintID
+        func isSamePerson(_ key: String) -> Bool {
+            key == speakerKey || (voiceprintID != nil && transcript.speaker(for: key)?.voiceprintID == voiceprintID)
+        }
+        func isOtherRemote(_ key: String) -> Bool {
+            !isSamePerson(key) && transcript.speaker(for: key)?.isMe != true
+        }
+
+        // その話者の発言。
+        var own: [ClosedRange<Double>] = []
+        for segment in transcript.segments.sorted(by: { $0.start < $1.start }) where isSamePerson(segment.speakerKey) {
+            let start = max(0, segment.start - 0.15)
+            let end = max(start, segment.end + 0.2)
+            if let last = own.last, start - last.upperBound < 0.6 {
+                own[own.count - 1] = last.lowerBound...max(last.upperBound, end)
+            } else {
+                own.append(start...end)
             }
         }
-        if let run = current { runs.append(run) }
 
-        guard let longest = runs.max(by: { ($0.upperBound - $0.lowerBound) < ($1.upperBound - $1.lowerBound) }),
-              longest.upperBound - longest.lowerBound >= 0.8
+        // 他の人の声。
+        var others = transcript.segments
+            .filter { isOtherRemote($0.speakerKey) }
+            .map { ($0.start, $0.end) }
+        others += (transcript.speakerSpans ?? [])
+            .filter { isOtherRemote($0.speakerKey) }
+            .map { ($0.start, $0.end) }
+        let cuts = others.map { ($0.0 - otherSpeakerMargin)...max($0.0, $0.1) + otherSpeakerMargin }
+
+        let clean = subtracting(cuts, from: own)
+        guard let longest = clean.max(by: { ($0.upperBound - $0.lowerBound) < ($1.upperBound - $1.lowerBound) }),
+              longest.upperBound - longest.lowerBound >= minimumLength
         else { return nil }
-        let start = max(0, longest.lowerBound - 0.15)
-        let end = min(longest.upperBound + 0.2, start + maximumLength)
-        return start...end
+        return longest.lowerBound...min(longest.upperBound, longest.lowerBound + maximumLength)
+    }
+
+    /// `ranges` から `cuts` と重なる部分を取り除く。
+    static func subtracting(_ cuts: [ClosedRange<Double>], from ranges: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+        var pieces = ranges
+        for cut in cuts {
+            pieces = pieces.flatMap { piece -> [ClosedRange<Double>] in
+                guard cut.upperBound > piece.lowerBound, cut.lowerBound < piece.upperBound else { return [piece] }
+                var rest: [ClosedRange<Double>] = []
+                if cut.lowerBound > piece.lowerBound { rest.append(piece.lowerBound...cut.lowerBound) }
+                if cut.upperBound < piece.upperBound { rest.append(cut.upperBound...piece.upperBound) }
+                return rest
+            }
+        }
+        return pieces
     }
 
     /// 相手の声のトラック（Mac の音）から、範囲を m4a に書き出す。

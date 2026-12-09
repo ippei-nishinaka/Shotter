@@ -188,6 +188,7 @@ final class TranscriptionCoordinator: ObservableObject {
     ) -> Transcript {
         var speakers: [Transcript.Speaker] = []
         var segments: [Transcript.Segment] = []
+        var speakerSpans: [Transcript.SpeakerSpan]?
 
         // 相手側。話者分離の結果と時間がいちばん重なる話者にする。
         if let diarization, !diarization.segments.isEmpty {
@@ -197,6 +198,9 @@ final class TranscriptionCoordinator: ObservableObject {
                 order.append(segment.speaker)
             }
             let keyFor = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, "speaker-\($0 + 1)") })
+            speakerSpans = diarization.segments
+                .sorted { $0.start < $1.start }
+                .map { .init(speakerKey: keyFor[$0.speaker]!, start: $0.start, end: $0.end) }
 
             // エンジンは話者が替わっても間が短いと 1 区切りにするので、単語ごとに話者を決めて区切り直す。
             for phrase in remote {
@@ -262,7 +266,8 @@ final class TranscriptionCoordinator: ObservableObject {
             language: language.rawValue,
             engine: engine,
             createdAt: Date(),
-            notes: notes
+            notes: notes,
+            speakerSpans: speakerSpans
         )
     }
 
